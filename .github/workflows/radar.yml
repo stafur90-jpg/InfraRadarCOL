@@ -1,0 +1,32 @@
+name: Radar diario de infraestructura
+on:
+  schedule:
+    - cron: '23 11 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['recolector.py', '.github/workflows/radar.yml']
+permissions:
+  contents: read
+jobs:
+  fuentes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /recolector.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install beautifulsoup4==4.15.0
+      - run: python recolector.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-publico
+          path: corte-publico.json
+          retention-days: 30
+          if-no-files-found: error
