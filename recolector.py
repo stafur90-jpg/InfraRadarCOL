@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
+import unicodedata
 from pathlib import Path
 import re
 from urllib.error import HTTPError
@@ -21,7 +22,7 @@ PRENSA = {
     "Portafolio": ("https://www.portafolio.co/economia/infraestructura", "a.c-articulo__titulo__txt[href]", "/economia/infraestructura/"),
 }
 FUENTES = ["RUAPP", "SECOP II", *PRENSA]
-RUAPP = "https://fd-apiaccesogeneraldnp-dev.azurefd.net/ruapp/api/v1/ruaProyectosFilter?itemPagina=100&pagina=1"
+RUAPP = "https://fd-apiaccesogeneraldnp-dev.azurefd.net/ruapp/api/v1/ruaProyectosFilter?itemPagina=500&pagina="
 SECOP = "https://www.datos.gov.co/resource/p6dx-8zbt.json"
 CAMPOS = ("id_del_proceso,referencia_del_proceso,entidad,departamento_entidad,"
           "nombre_del_procedimiento,descripci_n_del_procedimiento,precio_base,"
@@ -63,7 +64,7 @@ def ruapp(datos):
             continue
         codigo=str(int(r["proCodigo"]))
         clave="RUAPP-"+codigo
-        registros[clave]=dict(id=clave,titulo=r["proNombre"].strip(),objeto=r.get("proObjeto") or "",
+        registros[clave]=dict(id=clave,estudio=(r.get("proEnlaceExterno") or "").strip(),titulo=r["proNombre"].strip(),objeto=r.get("proObjeto") or "",
             entidad=r["ruaEntidades"]["entNombre"].strip(), sector=r["grlSectoresEconomicosProyecto"]["secNombre"].strip(),
             fase=r["ruaEtapasProyectos"]["etaNombre"].strip(),modalidad=r["ruaTiposApps"]["tipNombre"].strip(),
             inversion=r.get("proCostosEstimInversion"),operacion=r.get("proCostosEstimOperacionMtto"),
@@ -71,6 +72,60 @@ def ruapp(datos):
             fecha=r["proFchTrans"][:10], referencia=r.get("proCodInterno"),
             url="https://ruapp.dnp.gov.co/projects/detail?id="+codigo)
     return list(registros.values())
+
+
+def registro_completo(descarga=descargar):
+    """Leer hasta agotar el listado. Un error invalida el corte, nunca la copia anterior."""
+    filas=[]
+    vistos=set()
+    for pagina in range(1,101):
+        lote=json.loads(descarga(RUAPP+str(pagina)))
+        if not isinstance(lote,list):
+            raise ValueError("Formato RUAPP desconocido")
+        if not lote:
+            if not filas:
+                raise ValueError("Registro sin datos")
+            return filas
+        ids={int(x["proCodigo"]) for x in lote}
+        if len(ids)!=len(lote) or vistos.intersection(ids):
+            raise ValueError("Páginas RUAPP solapadas")
+        vistos.update(ids)
+        filas.extend(ruapp(lote))
+    raise ValueError("RUAPP incompleto")
+
+
+def texto_app(valor):
+    normal=unicodedata.normalize("NFD",(valor or "").lower())
+    return " ".join(re.findall("[a-z0-9]+","".join(c for c in normal if not unicodedata.combining(c))))
+
+
+def es_app(r):
+    """Exigir evidencia de APP y que el objeto sea el proyecto principal."""
+    tipo=texto_app(r.get("tipo_de_contrato"))
+    if tipo not in ("concesion","otro","otros","otro tipo de contrato","no definido","app","asociacion publico privada",""):
+        return False
+    objeto=texto_app(" ".join(r.get(k) or "" for k in ("nombre_del_procedimiento","descripci_n_del_procedimiento")))
+    modalidad=texto_app(r.get("modalidad_de_contratacion"))
+    if re.search(r"\b(interventor\w*|consultor\w*|asesor\w*|auditor\w*|supervision|evaluador\w*|"
+                 r"estructurador\w*|obras? publicas?|contrato de obra|prestacion de servicios|suministros?|"
+                 r"apoyo a la gestion|concurso de meritos|gerencia de proyectos?|evaluacion (?:de|del)|"
+                 r"estructuracion (?:de|del|tecnica|integral)|aplicacion movil|software)\b",objeto+" "+modalidad):
+        return False
+    if re.search(r"\bestudios (?:y disenos|de factibilidad)\b", objeto) and not (
+            re.search(r"\bfinancia(?:cion|miento)\b",objeto) and "operacion" in objeto):
+        return False
+    if re.search(r"\b(?:no es|no constituye|sin|distinto de) (?:una? |esquema )?(?:app|asociacion publico privada)\b",objeto):
+        return False
+    texto=" ".join((objeto,modalidad,tipo))
+    explicita=re.search(r"\b(?:asociacion(?:es)? public[oa]s? privad[ao]s?|ley 1508|a p p|app)\b",texto)
+    principal=tipo in ("concesion","app","asociacion publico privada") or re.search(
+        r"\b(?:concesion(?:ario)?|precalificacion|asociacion publico privada|(?:contrato|proyecto|esquema|modalidad) (?:de |bajo )?app|operacion y mantenimiento)\b",objeto)
+    activo=re.search(r"\b(?:infraestructura|vias?|viales?|vial|carreteras?|calzadas?|puentes?|corredor(?:es)?|"
+                     r"ferroviari\w*|ferre[oa]s?|ferrocarril|metro|transporte|terminales?|terminal|puertos?|aeropuertos?|"
+                     r"aeroportuari\w*|portuari\w*|tunel(?:es)?|muelles?|transmilenio|hospitales?|hospital|salud|"
+                     r"educativ\w*|colegios?|escuelas?|universidad|penitenciari\w*|carcel\w*|acueductos?|"
+                     r"agua potable|alcantarillado|ptar|ptap|residuos|energia|alumbrado|subestacion|parques?|estadio|edificios?|viviendas?|saneamiento)\b",objeto)
+    return bool(explicita and principal and activo)
 
 
 def secop():
@@ -87,7 +142,7 @@ def secop():
         lote=json.loads(descargar(SECOP+"?"+query))
         if not isinstance(lote,list):
             raise ValueError()
-        datos.extend(lote)
+        datos.extend(r for r in lote if es_app(r))
         if len(lote)<1000:
             return datos
     raise ValueError("Corte incompleto")
@@ -96,12 +151,12 @@ def secop():
 def consultar(nombre):
     try:
         if nombre=="RUAPP":
-            filas=ruapp(json.loads(descargar(RUAPP)))
+            return {"filas":registro_completo(),"completo":True}
         elif nombre=="SECOP II":
             filas=secop()
         else:
             filas=noticias(nombre,descargar(PRENSA[nombre][0]))
-        if not filas:
+        if not filas and nombre!="SECOP II":
             raise ValueError()
         return {"filas":filas}
     except HTTPError as exc:
